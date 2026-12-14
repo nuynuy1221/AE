@@ -87,7 +87,7 @@ end
 
 local Log = _G.WSM_Log
 
-print("Version - 1.2.27 (Remove Halloween Event)")
+print("Version - 1.2.28 (Test)")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
