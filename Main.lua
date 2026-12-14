@@ -1892,6 +1892,7 @@ Log.dev("\n[Step 2] Starting auto-func")
 -- CFG.skipGUI = true -> ไม่แตะ game GUI เลย (กัน SugarHubGUI โดน pg:Clear())
 -- CFG.killUI  = false -> กันเหมือนกัน ถ้าวันหลังเปิด skipGUI
 -- ============================================
+local isEventLandmark  -- HOTFIX: hoisted out of the Flat FPS do-block so the Map Purge block (~2289) sees this local, not a nil global
 do
 --[==[
 	Flat + Max-FPS Booster   |   Roblox executor, client-side only
@@ -1941,7 +1942,6 @@ local function isCharacter(o)
 end
 
 -- Event landmark test. Lives above strip() because strip()'s first pass over workspace runs right away.
-local isEventLandmark
 do
     local NAMES = {
         ["Reindeer Ice Lake"] = true,
