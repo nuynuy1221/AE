@@ -176,6 +176,40 @@ Config.UpgradeClass = Config.UpgradeClass or {}  -- Table เช่น {"Cyborg"
 -- Config.Diamonds: no default (if not set externally = nil = never send DONE)
 -- Config.AutoReturnLobby: default on. In a farm map, teleport back to Lobby when a class level-up is ready
 --   or all goals are met (so the Lobby can upgrade the class / send DONE). Set false to disable.
+Config.CandyFarm = Config.CandyFarm ~= false  -- default on; set false to disable
+Config.CandyStopMargin = tonumber(Config.CandyStopMargin) or 25  -- seconds before opening
+Config.CandyJobBudget = tonumber(Config.CandyJobBudget) or 20  -- reserve enough time for one candy job
+Config.CandyFeed = Config.CandyFeed ~= false
+Config.CandyLights = Config.CandyLights ~= false
+-- Phase 5B-1 toggles (default on): Auto Coins, its warp fallback, and the four new candy kinds
+Config.AutoCoins = Config.AutoCoins ~= false
+Config.CoinWarpFallback = Config.CoinWarpFallback ~= false
+Config.CandyBalance = Config.CandyBalance ~= false
+Config.CandyLava = Config.CandyLava ~= false
+Config.CandySnowstuck = Config.CandySnowstuck ~= false
+Config.CandyRace = Config.CandyRace ~= false
+
+local TaskLock, DragLock
+do
+    local function newLock()
+        local L = {owner = nil}
+        function L.tryAcquire(name) if L.owner == nil or L.owner == name then L.owner = name return true end return false end
+        function L.acquire(name, timeout)
+            local t0 = os.clock()
+            while not L.tryAcquire(name) do
+                if timeout and os.clock() - t0 > timeout then return false end
+                task.wait(0.1)
+            end
+            return true
+        end
+        function L.release(name) if L.owner == name then L.owner = nil end end
+        function L.isFree() return L.owner == nil end
+        return L
+    end
+    TaskLock = newLock()
+    DragLock = newLock()
+    _G.TaskLock, _G.DragLock = TaskLock, DragLock
+end
 
 -- Horst and Masterp must not be on together: kick the player and stop the script
 if Config.Horst and Config.Masterp then
@@ -1906,8 +1940,55 @@ local function isCharacter(o)
 	return false
 end
 
+-- Event landmark test. Lives above strip() because strip()'s first pass over workspace runs right away.
+local isEventLandmark
+do
+    local NAMES = {
+        ["Reindeer Ice Lake"] = true,
+        ["Light Chain Test"] = true,
+        ["Reindeer Tangled Lights"] = true,
+        ["Reindeer Ice Race"] = true,
+        ["Chubby Reindeer Shelter"] = true,
+        ["Reindeer Food Shelter"] = true,
+    }
+    isEventLandmark = function(name)
+        if NAMES[name] then return true end
+        return string.find(name, "Reindeer", 1, true) ~= nil
+            or string.find(name, "Light Chain", 1, true) ~= nil
+            or string.find(name, "Tangled Lights", 1, true) ~= nil
+    end
+end
+
+-- STEP 4 (F-07): true when o sits under an event landmark (workspace.Map.Landmarks.<root>).
+-- Walks up once per part, but the answer is cached per landmark root.
+local inEventLandmark
+do
+    local rootCache = setmetatable({}, {__mode = "k"})
+    inEventLandmark = function(o)
+        local p = o
+        while p and p.Parent do
+            local parent = p.Parent
+            if parent.Name == "Landmarks" and parent.Parent and parent.Parent.Name == "Map"
+                and parent.Parent.Parent == workspace then
+                local cached = rootCache[p]
+                if cached == nil then
+                    cached = isEventLandmark(p.Name) == true
+                    rootCache[p] = cached
+                end
+                return cached
+            end
+            p = parent
+        end
+        return false
+    end
+end
+
 local function strip(o)
 	if CFG.skipCharacters and isCharacter(o) then return end
+	-- STEP 4 (F-07): leave event-landmark parts and Ice/Glacier/Snow surfaces alone
+	-- (forcing Plastic on the Ice race floor changes its friction)
+	if o:IsA("BasePart") and (o.Material == Enum.Material.Ice or o.Material == Enum.Material.Glacier
+		or o.Material == Enum.Material.Snow or inEventLandmark(o)) then return end
 	local cn = o.ClassName
 
 	-- ลบเสื้อผ้า/หมวก ตรงนี้ตั้งใจไม่ทำแล้ว เพราะ Destroy แล้วกู้คืนไม่ได้
@@ -2205,7 +2286,7 @@ local function purgePrune(inst)
 	local keep = PURGE_KEEP[purgePathOf(inst)]
 	if not keep then return end
 	for _, child in ipairs(inst:GetChildren()) do
-		if not keep[child.Name] then
+		if not keep[child.Name] and not isEventLandmark(child.Name) then
 			-- Landmarks: เก็บพื้นจริงของ landmark ไว้ (Ground/GrassFolder/Mud) กันพื้นเป็นรู
 			if inst == purgeMap:FindFirstChild("Landmarks") then
 				destroyKeepGround(child)
@@ -2330,24 +2411,54 @@ task.spawn(function()
         local hrp = getHRP()
         if not hrp then return false end
 
-        local success = pcall(function()
-            local StartDrag = ReplicatedStorage.RemoteEvents.RequestStartDraggingItem
-            local StopDrag = ReplicatedStorage.RemoteEvents.StopDraggingItem
-
-            StartDrag:FireServer(item)
-            task.wait(0.1)
-
-            if item:IsA("Model") then
-                item:PivotTo(CFrame.new(hrp.Position))
-            else
-                item.CFrame = CFrame.new(hrp.Position)
+        local success = false
+        if _G.StrongholdWaitWindow == true then
+            -- F-06: non-blocking. If another owner (e.g. a warp "Pull") holds DragLock, skip this item this tick.
+            local owner = "Eat"
+            if not DragLock.tryAcquire(owner) then
+                return "BUSY"
             end
+            do
+                success = pcall(function()
+                    local StartDrag = ReplicatedStorage.RemoteEvents.RequestStartDraggingItem
+                    local StopDrag = ReplicatedStorage.RemoteEvents.StopDraggingItem
 
-            task.wait(0.1)
-            StopDrag:FireServer(item)
-        end)
+                    StartDrag:FireServer(item)
+                    task.wait(0.1)
+
+                    if item:IsA("Model") then
+                        item:PivotTo(CFrame.new(hrp.Position))
+                    else
+                        item.CFrame = CFrame.new(hrp.Position)
+                    end
+
+                    task.wait(0.1)
+                    StopDrag:FireServer(item)
+                end)
+                DragLock.release(owner)
+            end
+        else
+            success = pcall(function()
+                local StartDrag = ReplicatedStorage.RemoteEvents.RequestStartDraggingItem
+                local StopDrag = ReplicatedStorage.RemoteEvents.StopDraggingItem
+
+                StartDrag:FireServer(item)
+                task.wait(0.1)
+
+                if item:IsA("Model") then
+                    item:PivotTo(CFrame.new(hrp.Position))
+                else
+                    item.CFrame = CFrame.new(hrp.Position)
+                end
+
+                task.wait(0.1)
+                StopDrag:FireServer(item)
+            end)
+        end
         return success
     end
+    -- C2: exported so the coin pass can reuse the game's pull (this function is defined inside the auto-eat task).
+    _G.pullItem = pullItem
 
     local function consumeItem(item)
         if not Client.PlayerHandler.Alive then return false end
@@ -2375,8 +2486,10 @@ task.spawn(function()
         if currentHunger < MIN_HUNGER then
             local food = findClosestFood()
             if food then
-                pullItem(food)
-                consumeItem(food)
+                -- F-06: consume only after a real pull. "BUSY" = DragLock held elsewhere; false = pull errored or no HRP.
+                if pullItem(food) == true then
+                    consumeItem(food)
+                end
             end
         end
 
@@ -3091,6 +3204,10 @@ local CRAFTING_BENCH_ITEMS = {
     ["Chair"] = true,
     -- Bolt/Broken Fan/Microwave/Log/Old Radio/Sheet Metal → ดึงเฉพาะตอน Step 3.5 Wood chopping (manual)
 }
+local function isCandyProtected(name)
+    return Config.CandyFarm == true
+        and (string.find(name, "Candy", 1, true) or string.find(name, "Present", 1, true)) ~= nil
+end
 -- ของที่ดึงไปกองไฟ (เฉพาะตอนบิน)
 local FIRE_FUEL_ITEMS = {
     ["Fuel Canister"] = true,
@@ -3122,7 +3239,13 @@ local function warpItemToTarget(item, targetPos)
     warpedItems[item] = true
 
     task.spawn(function()
-        pcall(function()
+        local useLock = _G.StrongholdWaitWindow == true
+        local owner = {name = "Pull", item = item}
+        if useLock and not DragLock.acquire(owner, 3) then
+            warpedItems[item] = nil
+            return
+        end
+        local ok = pcall(function()
             local StartDrag = ReplicatedStorage.RemoteEvents.RequestStartDraggingItem
             local StopDrag = ReplicatedStorage.RemoteEvents.StopDraggingItem
 
@@ -3138,6 +3261,10 @@ local function warpItemToTarget(item, targetPos)
             task.wait(0.1)
             StopDrag:FireServer(item)
         end)
+        if useLock then
+            DragLock.release(owner)
+            if not ok then warpedItems[item] = nil end
+        end
     end)
 end
 
@@ -3197,7 +3324,7 @@ task.spawn(function()
                             elseif name == "Log" and not woodDone then
                                 toBench(item)
                             end
-                        elseif item:GetAttribute("Scrappable")
+                        elseif not isCandyProtected(name) and item:GetAttribute("Scrappable")
                             and name ~= "Part" and name ~= "Cabin" and name ~= "Model" and name ~= "woodplanks" then
                             if not scrapDone then toBench(item) end
                         end
@@ -3542,11 +3669,11 @@ local function flyAndWarpItems()
                 if not warpedItems[item] and item.Name ~= "Sapling" then
                     local name = item.Name
                     -- Whitelist: ดึงเฉพาะที่อนุญาต (กัน Structure parts จาก Cabin/Model/Part)
-                    local isAllowed = CRAFTING_BENCH_ITEMS[name]
+                    local isAllowed = not isCandyProtected(name) and (CRAFTING_BENCH_ITEMS[name]
                         or FIRE_FUEL_ITEMS[name]
                         or (item:GetAttribute("Scrappable")
                             and name ~= "Part" and name ~= "Cabin" and name ~= "Model"
-                            and name ~= "woodplanks")
+                            and name ~= "woodplanks"))
                     -- ไม่เช็ค Slept แล้ว: ของที่อยู่ใน whitelist ดึงได้เลย
                     local canPull = isAllowed
                     if canPull then
@@ -3590,11 +3717,11 @@ local function flyAndWarpItems()
         if not warpedItems[item] and item.Name ~= "Sapling" then
             local name = item.Name
             -- Whitelist: ดึงเฉพาะที่อนุญาต (กัน Structure parts จาก Cabin/Model/Part)
-            local isAllowed = CRAFTING_BENCH_ITEMS[name]
+            local isAllowed = not isCandyProtected(name) and (CRAFTING_BENCH_ITEMS[name]
                 or FIRE_FUEL_ITEMS[name]
                 or (item:GetAttribute("Scrappable")
                     and name ~= "Part" and name ~= "Cabin" and name ~= "Model"
-                    and name ~= "woodplanks")
+                    and name ~= "woodplanks"))
             -- ไม่เช็ค Slept แล้ว: ของที่อยู่ใน whitelist ดึงได้เลย
             local canPull = isAllowed
             if canPull then
@@ -3662,6 +3789,8 @@ flyAndWarpItems()
 local floatAP = nil
 local floatAO = nil
 local followThread = nil
+-- C3: pin state on top of the floating objects. nil = no pin. {owner, pos, cf, created}. Set by pinCharacter only.
+local pinState = nil
 
 local function ensureFloating(targetPos)
     local char = LocalPlayer.Character
@@ -3707,7 +3836,7 @@ local function ensureFloating(targetPos)
                 if not h or not hum or hum.Health <= 0 then
                     break
                 end
-                floatAP.Position = h.Position
+                if not pinState then floatAP.Position = h.Position end  -- C3: a pin keeps its own target
                 task.wait(0.1)
             end
             followThread = nil
@@ -3716,7 +3845,19 @@ local function ensureFloating(targetPos)
 end
 _G.ensureFloating = ensureFloating  -- ponytail: expose after definition
 
+-- C3a: puts back the hold properties that applyPinHold changed, then clears the record.
+local function restorePinHold(st)
+    if not (st and st.prev) then return end
+    for i = #st.prev, 1, -1 do
+        local e = st.prev[i]
+        pcall(function() e[1][e[2]] = e[3] end)
+    end
+    st.prev = nil
+end
+
 local function disableFloating()
+    restorePinHold(pinState)  -- C3a: exact prior values come back before the objects are destroyed
+    pinState = nil  -- C3: death, removal and tree-flight cleanup also drop any pin
     if followThread then
         pcall(function() task.cancel(followThread) end)
         followThread = nil
@@ -3725,6 +3866,57 @@ local function disableFloating()
     pcall(function() if floatAO then floatAO:Destroy() end end)
     floatAP = nil
     floatAO = nil
+end
+
+-- C3a: saves the prior values, then makes the existing constraints hold firmly.
+-- RigidityEnabled is used when the setup supports it; otherwise the force/torque limit is raised to math.huge.
+-- Nothing here touches Anchored.
+local function applyPinHold(st)
+    st.prev = {}
+    local function setKeep(obj, key, value)
+        local readOk, old = pcall(function() return obj[key] end)
+        if readOk and old ~= nil then table.insert(st.prev, {obj, key, old}) end
+        return (pcall(function() obj[key] = value end))
+    end
+    local ap, ao = floatAP, floatAO
+    if ap and not setKeep(ap, "RigidityEnabled", true) then setKeep(ap, "MaxForce", math.huge) end
+    if ao and not setKeep(ao, "RigidityEnabled", true) then setKeep(ao, "MaxTorque", math.huge) end
+end
+
+-- C3: pin mode built on the floating objects. Holds the character at cf (position and orientation).
+-- owner is "Candy" or "Coin". A pin is refused while tree flight (or other floating) is active, so tree flight is not touched.
+-- Calling pinCharacter again with the same owner moves the pin to the new cf.
+local function pinCharacter(cf, owner)
+    if not cf or not owner then return false end
+    local st = pinState
+    if st then
+        if st.owner ~= owner then return false end
+    else
+        if floatAP and floatAP.Parent then
+            Log.dev("[Candy] pin skipped: floating busy")
+            return false
+        end
+        st = {owner = owner, created = true}
+    end
+    ensureFloating(cf.Position)
+    if not (floatAP and floatAP.Parent) then return false end
+    if not st.prev then applyPinHold(st) end  -- C3a: first pin saves prior values
+    st.pos, st.cf = cf.Position, cf
+    pinState = st  -- set in the same synchronous block as ensureFloating, so the follow thread never sees a gap
+    floatAP.Position = cf.Position
+    if floatAO then floatAO.CFrame = cf end
+    return true
+end
+
+-- C3: unpins only when owner matches. Restores the hold properties first (C3a), then removes the
+-- floating objects if the pin created them.
+local function unpinCharacter(owner)
+    local st = pinState
+    if not st or st.owner ~= owner then return false end
+    pinState = nil
+    restorePinHold(st)
+    if st.created then disableFloating() end
+    return true
 end
 
 -- Stop physics constraints before character teardown can invalidate their attachments.
@@ -4912,7 +5104,8 @@ do
                 pcall(function()
                     for _, child in ipairs(folder:GetChildren()) do
                         -- ห้ามลบ workspace.Map.Landmarks.Stronghold
-                        if not (folderName == "Landmarks" and child.Name == "Stronghold") then
+                        if not (folderName == "Landmarks"
+                            and (child.Name == "Stronghold" or isEventLandmark(child.Name))) then
                             -- Landmarks: เก็บพื้นจริงของ landmark ไว้ กันพื้นเป็นรูหลังลบแมพ
                             if folderName == "Landmarks" then
                                 destroyKeepGround(child)
@@ -5003,6 +5196,1543 @@ _G.finalGateBasePos = finalGateBasePos
 Log.dev(string.format("📌 FinalGate base pos: %.2f, %.2f, %.2f",
     finalGateBasePos.X, finalGateBasePos.Y, finalGateBasePos.Z))
 
+local CandyFarm = {running = false, stopRequested = false}
+do
+    local kindFail = {}
+    local disabledKinds = {}
+    local lastTry = setmetatable({}, {__mode = "k"})
+    local skippedCanes = setmetatable({}, {__mode = "k"})
+    local doneLandmarks = {}
+    local leftSince = {}            -- R2: landmark name -> os.clock() of its last ReindeerLeaving
+    local jobRunning = false        -- R5: true only while doOneCandyJob is executing a job
+    local pineCache = setmetatable({}, {__mode = "k"})
+    local CONNECTIONS = {}          -- F-09: keeps the ReindeerLeaving connection; connected only once
+    local currentDeadline = nil     -- F-02: deadline of the job that is running (nil = no job)
+    local currentJobStart = nil     -- R2: os.clock() taken in doOneCandyJob; leftSince must be >= this
+
+    local function candyHRP()
+        local character = LocalPlayer.Character
+        local hrp = character and character:FindFirstChild("HumanoidRootPart")
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if hrp and humanoid and humanoid.Health > 0 then return hrp, humanoid end
+        return nil
+    end
+
+    -- F-02 / F-19: checked between every step. True when stop was requested, the gate closed,
+    -- or the job deadline (min(jobStart + kindBudget, gateOpenTime - CandyStopMargin)) has passed.
+    local function candyShouldAbort()
+        if CandyFarm.stopRequested or _G.StrongholdWaitWindow ~= true then return true end
+        return currentDeadline ~= nil and os.clock() >= currentDeadline
+    end
+
+    -- F-18: a job returns "ABORT" when this is true (abort flag, deadline, or character death).
+    local function stepStop()
+        return candyShouldAbort() or candyHRP() == nil
+    end
+
+    local function findPath(root, names)
+        local current = root
+        for _, name in ipairs(names) do
+            if not current then return nil end
+            current = current:FindFirstChild(name)
+        end
+        return current
+    end
+
+    local function getPivotPosition(instance)
+        if not instance then return nil end
+        if instance:IsA("Model") then return instance:GetPivot().Position end
+        if instance:IsA("BasePart") then return instance.Position end
+        return nil
+    end
+
+    local function candyCanesCount()
+        return tonumber(LocalPlayer:GetAttribute("CandyCanes")) or 0
+    end
+
+    -- Warps ~3 studs above the prompt, fires it, and waits for expectFn (up to timeout s).
+    -- F-04: the InputHold fallback runs only when the prompt still exists, is Enabled and expectFn is
+    -- still false; at most once per call. Returns true only when expectFn became true.
+    local function candyFirePrompt(prompt, expectFn, timeout)
+        local ok, result = pcall(function()
+            if not prompt or prompt.ClassName ~= "ProximityPrompt" or not prompt.Enabled then
+                return false
+            end
+            local parent = prompt.Parent
+            local pos
+            if parent and parent.ClassName == "Attachment" then
+                pos = parent.WorldPosition
+            elseif parent and parent:IsA("BasePart") then
+                pos = parent.Position
+            else
+                return false
+            end
+            local hrp = candyHRP()
+            if not hrp or candyShouldAbort() then return false end
+            hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+            pinCharacter(hrp.CFrame, "Candy")  -- C3
+            task.wait(0.2)
+            if candyShouldAbort() then return false end
+
+            local function pollExpected()
+                local started = os.clock()
+                repeat
+                    if candyShouldAbort() then return false end
+                    local expectOk, expected = pcall(expectFn)
+                    if expectOk and expected then return true end
+                    task.wait(0.1)
+                until os.clock() - started >= (timeout or 3)
+                return false
+            end
+
+            local fired = false
+            if type(fireproximityprompt) == "function" then
+                fired = pcall(fireproximityprompt, prompt)
+            end
+            if fired and pollExpected() then return true end
+            if candyShouldAbort() or not prompt.Parent or not prompt.Enabled then return false end
+            local nowOk, nowExpected = pcall(expectFn)
+            if nowOk and nowExpected then return true end
+
+            local began = false
+            local beginOk = pcall(function()
+                prompt:InputHoldBegin()
+                began = true
+            end)
+            if not beginOk or not began then return false end
+            task.wait((tonumber(prompt.HoldDuration) or 0) + 0.25)
+            pcall(function() prompt:InputHoldEnd() end)
+            if candyShouldAbort() then return false end
+            return pollExpected()
+        end)
+        unpinCharacter("Candy")  -- C3: runs on every path, including errors
+        return ok and result == true
+    end
+
+    local function resolveLandmarkName(model)
+        local landmarks = findPath(workspace, {"Map", "Landmarks"})
+        local current = model
+        while current and current.Parent and current.Parent ~= landmarks do
+            current = current.Parent
+        end
+        if landmarks and current and current.Parent == landmarks then
+            return current.Name
+        end
+        return nil
+    end
+
+    local function landmarkReindeerPosition(landmarkName)
+        local landmark = findPath(workspace, {"Map", "Landmarks", landmarkName})
+        if not landmark then return nil end
+        for _, descendant in ipairs(landmark:GetDescendants()) do
+            if string.find(descendant.Name, "Reindeer", 1, true) then
+                local ok, pos = pcall(getPivotPosition, descendant)
+                if ok and pos then return pos end
+            end
+        end
+        return nil
+    end
+
+    -- R2: per-landmark. A success check reads leftSince[landmarkName] >= jobStart.
+    -- Fallback when the model is not under Map.Landmarks: match the leaving position to an event landmark's reindeer (<= 20 studs).
+    pcall(function()
+        local remote = findPath(ReplicatedStorage, {"RemoteEvents", "ReindeerLeaving"})
+        if remote and remote.ClassName == "RemoteEvent" and CONNECTIONS.reindeerLeaving == nil then
+            CONNECTIONS.reindeerLeaving = remote.OnClientEvent:Connect(function(model, _, pos)
+                local name = resolveLandmarkName(model)
+                if not name and typeof(pos) == "Vector3" then
+                    local landmarks = findPath(workspace, {"Map", "Landmarks"})
+                    if landmarks then
+                        for _, lm in ipairs(landmarks:GetChildren()) do
+                            if isEventLandmark(lm.Name) then
+                                local rp = landmarkReindeerPosition(lm.Name)
+                                if rp and (pos - rp).Magnitude <= 20 then
+                                    name = lm.Name
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+                if name then
+                    leftSince[name] = os.clock()
+                    doneLandmarks[name] = true
+                end
+            end)
+        end
+    end)
+    local classFreeSince = nil
+    local lastClassCheck = nil
+    local lastClassBusy = true
+    local function classActive(isClass, doneFn)
+        if not isClass then return false end
+        local ok, done = pcall(doneFn)
+        return not (ok and done == true) -- selected class: error/unknown = busy
+    end
+    -- F-17: same instance the lobby watcher reads (ClassProgress[Class].CanLevelUp)
+    local function classCanLevelUp()
+        local equipped = LocalPlayer:GetAttribute("Class")
+        local cpf = LocalPlayer:FindFirstChild("ClassProgress")
+        local folder = cpf and equipped and cpf:FindFirstChild(equipped)
+        if not folder then return false end
+        return folder:GetAttribute("CanLevelUp") and true or false
+    end
+    local function classQuestActive()
+        local now = os.clock()
+        if lastClassCheck and now - lastClassCheck < 2 then
+            return lastClassBusy
+        end
+        lastClassCheck = now
+        local ok, busy = pcall(function()
+            local Witch = _G.WSM_Witch
+            local GhostRanger = _G.WSM_GhostRanger
+            local Assassin = _G.WSM_Assassin
+            local Pyromaniac = _G.WSM_Pyromaniac
+            local Gunslinger = _G.WSM_Gunslinger
+            return classActive(isVampire, function() return Vampire.isAllQuestDone() end)
+                or classActive(isAlienScientist, function() return isAlienScientistAllQuestDone() end)
+                or classActive(BGH and BGH.isBigGameHunter, function() return BGH.isBigGameHunterAllQuestDone() end)
+                or classActive(Woodsman and Woodsman.isWoodsman, function() return Woodsman.isAllQuestDone() end)
+                or classActive(Necromancer and Necromancer.isNecromancer, function() return Necromancer.isAllQuestDone() end)
+                or classActive(Witch and Witch.isWitch, function() return Witch.isAllQuestDone() end)
+                or classActive(GhostRanger and GhostRanger.isGhostRanger, function() return GhostRanger.isAllQuestDone() end)
+                or classActive(Assassin and Assassin.isAssassin, function() return Assassin.isAllQuestDone() end)
+                or classActive(Pyromaniac and Pyromaniac.isPyromaniac, function() return Pyromaniac.isAllQuestDone() end)
+                or classActive(Gunslinger and Gunslinger.isGunslinger, function() return Gunslinger.isAllQuestDone() end)
+                or classCanLevelUp() -- F-17: a level-up waiting in the lobby counts as busy
+        end)
+        lastClassBusy = not ok or busy == true -- unknown = busy (conservative)
+        return lastClassBusy
+    end
+    local function classBackgroundBusy()
+        if _G.ClassBgBusy == true then return true end -- manual override still honored
+        if classQuestActive() then classFreeSince = nil return true end
+        classFreeSince = classFreeSince or os.clock()
+        return os.clock() - classFreeSince < 5 -- 5 s grace so the module can warp back/unequip
+    end
+    local function candyCanWork()
+        local r = getStrongholdTimeRemaining()
+        local hrp = candyHRP()
+        return Config.CandyFarm == true
+            and _G.StrongholdWaitWindow == true
+            and not CandyFarm.stopRequested
+            and type(r) == "number"
+            and r > (Config.CandyStopMargin or 25)
+            and hrp ~= nil
+            and TaskLock.isFree()
+            and not classBackgroundBusy()
+    end
+
+    local function findOwnSled()
+        local sleds = workspace:FindFirstChild("Structures")
+        if not sleds then return nil end
+        for _, sled in ipairs(sleds:GetChildren()) do
+            if sled.Name == "Sled" and tostring(sled:GetAttribute("BuiltBy")) == tostring(LocalPlayer.UserId) then
+                return sled
+            end
+        end
+        return nil
+    end
+
+    -- ===== STEP 4 / STEP 7: Snowblower shared helpers (balance, lava, snow-stuck) =====
+    -- Kept in one table (SNOW) so the do-block adds few locals.
+    local SNOW = {}
+    local SNOWBLOWER_NAME = "Snowblower"
+    local HANDLED_LANDMARKS = {
+        ["Reindeer Balance Scales"] = true, ["Reindeer Lava Moat"] = true, ["Reindeer Ice Race"] = true,
+        ["Chubby Reindeer Shelter"] = true, ["Reindeer Food Shelter"] = true,
+    }
+    -- STEP 8 fallback path: HRP X/Z of the 14 samples at 21:48:00-21:48:13 in the earlier race log (pasted-text-5.txt)
+    local RACE_WAYPOINTS = {
+        {-557.9, -263.9}, {-559.3, -234.0}, {-574.4, -207.4}, {-578.6, -177.4}, {-599.2, -158.6},
+        {-629.1, -164.4}, {-659.2, -169.3}, {-682.1, -187.3}, {-678.2, -217.5}, {-659.2, -241.6},
+        {-636.4, -261.7}, {-612.3, -281.5}, {-582.3, -283.1}, {-557.2, -265.7},
+    }
+    SNOW.cache = setmetatable({}, {__mode = "k"})
+    SNOW.logged = setmetatable({}, {__mode = "k"})
+    SNOW.raceLogged = false
+
+    -- Returns the equipped Snowblower's RealModel (or the tool). nil = snowblower unavailable.
+    -- F1: if not equipped, first the game's own equip call with the Inventory item, the same form as the
+    -- axe equip (Client.InventoryHandler.RequestEquipItem(item)). Then wait up to 1.5 s for the tool on the
+    -- character. Humanoid:EquipTool from the Backpack is only a fallback. A failure is logged and retried after 10 s.
+    SNOW.equipRetryAt = 0
+    SNOW.getSnowblower = function()
+        local character = LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not character or not humanoid or humanoid.Health <= 0 then return nil end
+        local tool = character:FindFirstChild(SNOWBLOWER_NAME)
+        if not tool then
+            local function unavailable()
+                if not stepStop() then
+                    SNOW.equipRetryAt = os.clock() + 10
+                    Log.dev("[Candy] snowblower unavailable")
+                end
+                return nil
+            end
+            if os.clock() < SNOW.equipRetryAt then return nil end
+            local inventory = LocalPlayer:FindFirstChild("Inventory")
+            local invItem = inventory and inventory:FindFirstChild(SNOWBLOWER_NAME)
+            local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+            local inBag = backpack and backpack:FindFirstChild(SNOWBLOWER_NAME)
+            if not invItem and not inBag then return unavailable() end
+            if invItem then
+                pcall(function()
+                    local Client = require(LocalPlayer.PlayerScripts.Client)
+                    Client.InventoryHandler.RequestEquipItem(invItem)
+                end)
+            end
+            local t0 = os.clock()
+            repeat
+                task.wait(0.1)
+                tool = character:FindFirstChild(SNOWBLOWER_NAME)
+            until tool or os.clock() - t0 >= 1.5 or stepStop()
+            if not tool and inBag and not stepStop() then
+                pcall(function() humanoid:EquipTool(inBag) end)
+                t0 = os.clock()
+                repeat
+                    task.wait(0.1)
+                    tool = character:FindFirstChild(SNOWBLOWER_NAME)
+                until tool or os.clock() - t0 >= 0.5 or stepStop()
+            end
+            if not tool then
+                -- F7: a stop during the equip wait returns nil silently (no log, no cooldown), so the next attempt is not suppressed.
+                if stepStop() then return nil end
+                return unavailable()
+            end
+        end
+        return tool:FindFirstChild("RealModel", true) or tool
+    end
+
+    SNOW.snowOf = function()
+        local real = SNOW.getSnowblower()
+        return real and tonumber(real:GetAttribute("Snow")) or 0
+    end
+
+    SNOW.deadline = function()
+        return currentDeadline ~= nil and os.clock() >= currentDeadline
+    end
+
+    SNOW.settle = function(seconds)
+        local t0 = os.clock()
+        repeat task.wait(0.1) until stepStop() or os.clock() - t0 >= seconds
+    end
+
+    -- Sets Mode ("Vacuum" or "Shoot") by tapping R (the game's ToggleMode key). Up to 3 taps, 0.5 s wait each.
+    -- Every key down is followed by its release in the same call.
+    SNOW.setMode = function(mode)
+        local real = SNOW.getSnowblower()
+        if not real then return false end
+        local VIM = game:GetService("VirtualInputManager")
+        for _ = 1, 3 do
+            if real:GetAttribute("Mode") == mode then return true end
+            if stepStop() then return false end
+            pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.R, false, game) end)
+            task.wait(0.05)
+            pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.R, false, game) end)
+            local t0 = os.clock()
+            repeat task.wait(0.05) until real:GetAttribute("Mode") == mode or os.clock() - t0 >= 0.5 or stepStop()
+        end
+        return real:GetAttribute("Mode") == mode
+    end
+
+    -- F4: returns world X/Z of a point outside the footprint of `part` (box, local X/Z), or nil.
+    -- A point inside the footprint or within 2 studs of it is pushed out past its nearest edge by 8 studs
+    -- (along that edge's normal). If the first edge still leaves it inside, the next edge is tried.
+    SNOW.footprintSafe = function(part, px, pz)
+        local rel = part.CFrame:PointToObjectSpace(Vector3.new(px, part.Position.Y, pz))
+        local hx, hz = part.Size.X / 2, part.Size.Z / 2
+        local x, z = rel.X, rel.Z
+        local cands = {{x = x, z = z, gap = 0}}
+        if math.abs(x) <= hx + 2 and math.abs(z) <= hz + 2 then
+            local sx = x >= 0 and 1 or -1
+            local sz = z >= 0 and 1 or -1
+            cands = {
+                {x = sx * (hx + 8), z = z, gap = math.abs(hx - math.abs(x))},
+                {x = x, z = sz * (hz + 8), gap = math.abs(hz - math.abs(z))},
+            }
+            table.sort(cands, function(a, b) return a.gap < b.gap end)
+        end
+        for _, c in ipairs(cands) do
+            if math.abs(c.x) > hx or math.abs(c.z) > hz then
+                local w = part.CFrame:PointToWorldSpace(Vector3.new(c.x, 0, c.z))
+                return w.X, w.Z
+            end
+            Log.dev("[Candy] lava standoff unsafe")
+        end
+        return nil
+    end
+
+    -- Warps the HRP `dist` studs (max 18, inside the 25-stud aim range) from targetPos, on the ground,
+    -- facing the target. awayDir (optional) picks the side; default is the side the HRP is on.
+    -- excludeInst (optional) is ignored by the ground ray, so it is never stood on.
+    SNOW.standoff = function(targetPos, dist, excludeInst, awayDir)
+        local hrp = candyHRP()
+        if not hrp or not targetPos then return false end
+        local character = LocalPlayer.Character
+        local away = awayDir or Vector3.new(hrp.Position.X - targetPos.X, 0, hrp.Position.Z - targetPos.Z)
+        if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) end
+        away = Vector3.new(away.X, 0, away.Z)
+        if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) end
+        away = away.Unit * math.min(dist, 18)
+        local px, pz = targetPos.X + away.X, targetPos.Z + away.Z
+        -- F4: when excludeInst is a BasePart (the lava Surface), the stand point must end outside its footprint
+        if excludeInst and excludeInst:IsA("BasePart") then
+            local sx, sz = SNOW.footprintSafe(excludeInst, px, pz)
+            if not sx then return false end
+            px, pz = sx, sz
+        end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local ex = {}
+        if character then table.insert(ex, character) end
+        if excludeInst then table.insert(ex, excludeInst) end
+        params.FilterDescendantsInstances = ex
+        local hit = workspace:Raycast(Vector3.new(px, targetPos.Y + 60, pz), Vector3.new(0, -200, 0), params)
+        local groundY = hit and hit.Position.Y or targetPos.Y
+        local stand = Vector3.new(px, groundY + 3, pz)
+        hrp.CFrame = CFrame.lookAt(stand, Vector3.new(targetPos.X, stand.Y, targetPos.Z))
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        pinCharacter(hrp.CFrame, "Candy")  -- C3: hold the standoff spot for aimHold / the job
+        return true
+    end
+
+    -- Aims the camera at getPoint() from the HRP side, centers the mouse, holds MouseButton1 for `seconds`.
+    -- stopFn() (optional) ends it early. The button is released and the camera restored on every path.
+    SNOW.aimHold = function(getPoint, seconds, stopFn)
+        local cam = workspace.CurrentCamera
+        if not cam then return false end
+        local VIM = game:GetService("VirtualInputManager")
+        local savedType, savedCF = cam.CameraType, cam.CFrame
+        local vs = cam.ViewportSize
+        local cx, cy = vs.X / 2, vs.Y / 2
+        local down = false
+        local ok = pcall(function()
+            cam.CameraType = Enum.CameraType.Scriptable
+            pcall(function() VIM:SendMouseMoveEvent(cx, cy, game) end)
+            down = pcall(function() VIM:SendMouseButtonEvent(cx, cy, 0, true, game, 0) end)
+            if not down then error("mouse press failed") end
+            local t0 = os.clock()
+            repeat
+                if stepStop() or (stopFn and stopFn()) then break end
+                local hrp = candyHRP()
+                local p = getPoint()
+                if hrp and p then
+                    local eye = hrp.Position + Vector3.new(0, 2, 0)
+                    if (p - eye).Magnitude > 1 then cam.CFrame = CFrame.lookAt(eye, p) end
+                end
+                task.wait(0.1)
+            until os.clock() - t0 >= seconds
+        end)
+        if down then pcall(function() VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 0) end) end
+        pcall(function() cam.CameraType = savedType; cam.CFrame = savedCF end)
+        return ok
+    end
+
+    -- Walks the character to wp (within 4 studs on XZ). MoveTo for `timeout` s, then warps in steps.
+    -- Steps are <= 6 studs every 0.1 s, or <= 4 studs every 0.15 s when fine is true (sled driving, F2).
+    -- extraStop() (optional) is checked before every step. Returns true when it arrived.
+    SNOW.walkTo = function(wp, timeout, extraStop, fine)
+        local stepSize, stepWait = 6, 0.1
+        if fine then stepSize, stepWait = 4, 0.15 end
+        local function arrived()
+            local hrp = candyHRP()
+            return hrp ~= nil and Vector3.new(wp.X - hrp.Position.X, 0, wp.Z - hrp.Position.Z).Magnitude <= 4
+        end
+        unpinCharacter("Candy")  -- C3: walking (sled, race laps) must not be pinned
+        local hrp, humanoid = candyHRP()
+        if not hrp then return false end
+        humanoid:MoveTo(wp)
+        local t0 = os.clock()
+        repeat
+            if stepStop() or (extraStop and extraStop()) or arrived() then return arrived() end
+            task.wait(0.1)
+        until os.clock() - t0 >= timeout
+        for _ = 1, 60 do
+            if stepStop() or (extraStop and extraStop()) then return false end
+            if arrived() then return true end
+            local h = candyHRP()
+            if not h then return false end
+            local flat = Vector3.new(wp.X - h.Position.X, 0, wp.Z - h.Position.Z)
+            h.CFrame = CFrame.new(h.Position + flat.Unit * math.min(stepSize, flat.Magnitude))
+            h.AssemblyLinearVelocity = Vector3.zero
+            task.wait(stepWait)
+        end
+        return arrived()
+    end
+
+    -- STEP 7: snow-stuck candidate = not handled, not rescued, no Christmas Pine (lights), and either
+    -- its name has "snow" plus "stuck"/"buried"/"drift", or it has SnowPile descendants. Cached for 10 s.
+    SNOW.isCandidate = function(lm)
+        if HANDLED_LANDMARKS[lm.Name] then return false end
+        local now = os.clock()
+        local cached = SNOW.cache[lm]
+        if cached and now - cached.t < 10 then return cached.v end
+        local lower = string.lower(lm.Name)
+        local byName = string.find(lower, "snow", 1, true) ~= nil and (string.find(lower, "stuck", 1, true) ~= nil
+            or string.find(lower, "buried", 1, true) ~= nil or string.find(lower, "drift", 1, true) ~= nil)
+        local hasPile = false
+        for _, pile in ipairs(CollectionService:GetTagged("SnowPile")) do
+            if pile:IsDescendantOf(lm) then hasPile = true break end
+        end
+        local hasPine = false
+        for _, d in ipairs(lm:GetDescendants()) do
+            if d:IsA("Model") and string.sub(d.Name, 1, 14) == "Christmas Pine" then hasPine = true break end
+        end
+        local v = (byName or hasPile) and not hasPine
+        SNOW.cache[lm] = {v = v, t = now}
+        if v and not SNOW.logged[lm] then
+            SNOW.logged[lm] = true
+            Log.dev("[Candy] snowstuck candidate " .. lm.Name)
+        end
+        return v
+    end
+
+    -- STEP 3-9 feed helper: leave the sled with one Space tap, then log the occupied attribute.
+    local function leaveSled(sled)
+        local VIM = game:GetService("VirtualInputManager")
+        pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
+        task.wait(0.1)
+        pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+        Log.dev("[Candy] feed: left sled occupied=" .. tostring(sled:GetAttribute("occupied")))
+    end
+
+    local function findCandyJobs()
+        local jobs = {}
+        local now = os.clock()
+        if not disabledKinds.candy then
+            local folder = findPath(workspace, {"Christmas", "CandyCanes"})
+            if folder then
+                local canes = {}
+                for _, cane in ipairs(folder:GetChildren()) do
+                    local skipUntil = skippedCanes[cane] or 0
+                    if cane:GetAttribute("Interaction") == "ChristmasCandyCane"
+                        and cane:GetAttribute("Taken") ~= true
+                        and cane:GetAttribute("QueuedToTake") ~= true
+                        and skipUntil <= now then
+                        table.insert(canes, cane)
+                        if #canes >= 6 then break end
+                    end
+                end
+                if #canes > 0 then table.insert(jobs, {kind = "candy", target = "Candy Canes", items = canes}) end
+            end
+        end
+
+        if not disabledKinds.present then
+            local items = workspace:FindFirstChild("Items")
+            if items then
+                for _, item in ipairs(items:GetChildren()) do
+                    local userOpened = item:GetAttribute(tostring(LocalPlayer.UserId) .. "Opened")
+                    local isPresent = item.Name == "ChristmasPresent2" or item:GetAttribute("ChristmasPresent") == true
+                    if isPresent and item:GetAttribute("LocalOpened") ~= true and userOpened ~= true
+                        and (lastTry[item] or 0) + 120 <= now then
+                        table.insert(jobs, {kind = "present", target = item.Name, item = item})
+                        break
+                    end
+                end
+            end
+        end
+
+        -- STEP 3: the feed job checks for its own sled itself (logs "no own sled" and returns NONE)
+        local landmarks = findPath(workspace, {"Map", "Landmarks"})
+        if Config.CandyFeed ~= false and not disabledKinds.feed and landmarks then
+            local chubby = landmarks:FindFirstChild("Chubby Reindeer Shelter")
+            local food = landmarks:FindFirstChild("Reindeer Food Shelter")
+            if chubby and food and not doneLandmarks["Chubby Reindeer Shelter"]
+                and (lastTry["Chubby Reindeer Shelter"] or 0) + 120 <= now then
+                table.insert(jobs, {kind = "feed", target = "Chubby Reindeer Shelter", chubby = chubby, food = food})
+            end
+        end
+
+        if Config.CandyLights ~= false and not disabledKinds.lights and landmarks then
+            for _, landmark in ipairs(landmarks:GetChildren()) do
+                if isEventLandmark(landmark.Name) and not doneLandmarks[landmark.Name]
+                    and (lastTry[landmark.Name] or 0) + 120 <= now then
+                    local cache = pineCache[landmark]
+                    if not cache or now - cache.t > 10 then
+                        local pines = {}
+                        local lit, tangled
+                        for _, descendant in ipairs(landmark:GetDescendants()) do
+                            if descendant:IsA("Model") and string.sub(descendant.Name, 1, 14) == "Christmas Pine" then
+                                table.insert(pines, descendant)
+                                if descendant.Name == "Christmas Pine (lit)" then lit = descendant end
+                                if descendant.Name == "Christmas Pine (tangled)" then tangled = descendant end
+                            end
+                        end
+                        cache = {pines = pines, lit = lit, tangled = tangled, t = now}
+                        pineCache[landmark] = cache
+                    end
+                    if cache.lit and cache.tangled then
+                        table.insert(jobs, {kind = "lights", target = landmark.Name,
+                            landmark = landmark, pines = cache.pines, lit = cache.lit, tangled = cache.tangled})
+                        break
+                    end
+                end
+            end
+        end
+
+        -- Phase 5B-1: balance, lava, race and snow-stuck jobs. Each needs its landmark, not rescued, not done.
+        if landmarks then
+            local balance = landmarks:FindFirstChild("Reindeer Balance Scales")
+            if Config.CandyBalance ~= false and not disabledKinds.balance and balance
+                and balance:GetAttribute("Rescued") ~= true and not doneLandmarks[balance.Name]
+                and (lastTry[balance.Name] or 0) + 120 <= now then
+                table.insert(jobs, {kind = "balance", target = balance.Name, landmark = balance})
+            end
+            local lava = landmarks:FindFirstChild("Reindeer Lava Moat")
+            if Config.CandyLava ~= false and not disabledKinds.lava and lava
+                and lava:GetAttribute("Rescued") ~= true and not doneLandmarks[lava.Name]
+                and (lastTry[lava.Name] or 0) + 120 <= now then
+                table.insert(jobs, {kind = "lava", target = lava.Name, landmark = lava})
+            end
+            local race = landmarks:FindFirstChild("Reindeer Ice Race")
+            if Config.CandyRace ~= false and not disabledKinds.race and race
+                and race:GetAttribute("Rescued") ~= true and not doneLandmarks[race.Name]
+                and (lastTry[race.Name] or 0) + 120 <= now then
+                table.insert(jobs, {kind = "race", target = race.Name, landmark = race})
+            end
+            if Config.CandySnowstuck ~= false and not disabledKinds.snowstuck then
+                for _, lm in ipairs(landmarks:GetChildren()) do
+                    if lm:GetAttribute("Rescued") ~= true and not doneLandmarks[lm.Name]
+                        and (lastTry[lm.Name] or 0) + 120 <= now and SNOW.isCandidate(lm) then
+                        table.insert(jobs, {kind = "snowstuck", target = lm.Name, landmark = lm})
+                        break
+                    end
+                end
+            end
+        end
+        return jobs
+    end
+
+    -- Returns "OK" (any cane taken), "NONE" (none left to try), "FAIL", or "ABORT".
+    local function collectCandy(job)
+        local folder = findPath(workspace, {"Christmas", "CandyCanes"})
+        if not folder then return "NONE" end
+        local collectedAny = false
+        local attempted = 0
+        for _, cane in ipairs(job.items or {}) do
+            if stepStop() then return "ABORT" end
+            if cane.Parent == folder and cane:GetAttribute("Taken") ~= true
+                and cane:GetAttribute("QueuedToTake") ~= true then
+                local hrp = candyHRP()
+                local pos = getPivotPosition(cane)
+                if not hrp then return "ABORT" end
+                if not pos then return "FAIL" end
+                local before = candyCanesCount()
+                hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+                pinCharacter(hrp.CFrame, "Candy")  -- C3c: hold the cane spot while waiting for the take
+                attempted += 1
+                local started = os.clock()
+                local taken = false
+                repeat
+                    if stepStop() then unpinCharacter("Candy") return "ABORT" end
+                    if cane.Parent ~= folder or cane:GetAttribute("Taken") == true
+                        or cane:GetAttribute("QueuedToTake") == true
+                        or candyCanesCount() > before then
+                        taken = true
+                        break
+                    end
+                    task.wait(0.1)
+                until os.clock() - started >= 1.5
+                unpinCharacter("Candy")  -- C3c: unpin before the next movement (next cane warp or return)
+                if taken then
+                    collectedAny = true
+                    skippedCanes[cane] = nil
+                else
+                    skippedCanes[cane] = os.clock() + 30
+                end
+            end
+        end
+        if attempted == 0 then return "NONE" end
+        return collectedAny and "OK" or "FAIL"
+    end
+
+    -- Returns "OK" (opened), "NONE" (item already gone), "FAIL", or "ABORT".
+    local function presentJob(job)
+        local item = job.item
+        local items = workspace:FindFirstChild("Items")
+        if not item or not items or item.Parent ~= items then return "NONE" end
+        if stepStop() then return "ABORT" end
+        lastTry[item] = os.clock()
+        local prompt = findPath(item, {"Main", "ProximityAttachment", "ProximityInteraction"})
+        if not prompt then return "FAIL" end
+        local opened = candyFirePrompt(prompt, function()
+            return item.Parent ~= items or item:GetAttribute("LocalOpened") == true
+                or item:GetAttribute(tostring(LocalPlayer.UserId) .. "Opened") == true
+        end, 4)
+        if opened then return "OK" end
+        if stepStop() then return "ABORT" end
+        return "FAIL"
+    end
+
+    -- STEP 3 feed job. Returns "OK" | "FAIL" | "NONE" | "ABORT".
+    local function feedJob(job)
+        local sled = findOwnSled()
+        if not sled then
+            Log.dev("[Candy] feed: no sled")
+            lastTry["Chubby Reindeer Shelter"] = os.clock() -- 120 s cooldown before the next look
+            return "NONE"
+        end
+        lastTry["Chubby Reindeer Shelter"] = os.clock()
+
+        local foodMain = findPath(job.food, {"Functional", "Reindeer Food", "Main"})
+        local takePrompt = findPath(job.food,
+            {"Functional", "Reindeer Food", "Main", "ProximityAttachment", "ProximityInteraction"})
+        local chubbyHRP = findPath(job.chubby, {"Functional", "Chubby Reindeer", "HumanoidRootPart"})
+        local givePrompt = findPath(job.chubby,
+            {"Functional", "Chubby Reindeer", "HumanoidRootPart", "ProximityAttachment", "ProximityInteraction"})
+        if not foodMain or not takePrompt or not chubbyHRP or not givePrompt then return "FAIL" end
+
+        local function sledDistTo(pos)
+            local sledPos = getPivotPosition(sled)
+            if not sledPos or not pos then return -1 end
+            return (sledPos - pos).Magnitude
+        end
+        local function cargoVisible()
+            local cargo = findPath(sled, {"Cargo", "Reindeer Food"})
+            return cargo ~= nil and cargo:GetAttribute("CargoVisible") == true
+        end
+
+        -- STEP 9: sled push/drive. pushed = we are driving the sled (Push sled prompt succeeded).
+        -- The push and the walk are only done when the sled is not already within 12 studs of the target.
+        local pushed = false
+        local function leaveIfPushed()
+            if pushed then
+                pushed = false
+                leaveSled(sled)
+            end
+        end
+        local function sledAttached()
+            local hrp = candyHRP()
+            local sledPos = getPivotPosition(sled)
+            return hrp ~= nil and sledPos ~= nil and (sledPos - hrp.Position).Magnitude <= 12
+        end
+        local function driveSledTo(targetPos)
+            if sledDistTo(targetPos) <= 12 then return "OK" end
+            if not pushed then
+                local pushPrompt = findPath(sled, {"Engine", "ProximityAttachment", "ProximityInteraction"})
+                if not pushPrompt then
+                    Log.dev("[Candy] feed: push prompt missing")
+                    return "FAIL"
+                end
+                if stepStop() then return "ABORT" end
+                pushed = candyFirePrompt(pushPrompt, function()
+                    return sled:GetAttribute("LocalDriver") == true or sled:GetAttribute("occupied") == true
+                end, 2)
+                Log.dev(string.format("[Candy] feed: push sled ok=%s", tostring(pushed)))
+                if not pushed then return stepStop() and "ABORT" or "FAIL" end
+            end
+            SNOW.walkTo(targetPos, 3, function() return not sledAttached() end, true)
+            if stepStop() then return "ABORT" end
+            if not sledAttached() then
+                Log.dev("[Candy] feed: sled detached")
+                return "FAIL"
+            end
+            return "OK"
+        end
+
+        -- a. push the sled to the food shelter if it is not close yet
+        local r = driveSledTo(getPivotPosition(foodMain))
+        if r ~= "OK" then
+            leaveIfPushed()
+            return r
+        end
+
+        -- b. take the crate at the food shelter; it must appear on the own sled within 3 s
+        if stepStop() then leaveIfPushed() return "ABORT" end
+        local loaded = candyFirePrompt(takePrompt, cargoVisible, 3)
+        if stepStop() then leaveIfPushed() return "ABORT" end
+        if not loaded then
+            Log.dev(string.format("[Candy] feed: crate not loaded, sledDist=%.1f",
+                sledDistTo(getPivotPosition(foodMain))))
+            disabledKinds.feed = true -- for this match; not a FAIL, no retry
+            leaveIfPushed()
+            return "NONE"
+        end
+
+        -- c. drive the loaded sled to Chubby, then give the food; success = shelter food visible, Rescued, or ReindeerLeaving within 5 s
+        local chubbyPos = getPivotPosition(chubbyHRP)
+        r = driveSledTo(chubbyPos)
+        if r ~= "OK" then
+            leaveIfPushed()
+            return r
+        end
+        if stepStop() then leaveIfPushed() return "ABORT" end
+        local sledDist = sledDistTo(chubbyPos)
+        local started = os.clock()
+        local given = candyFirePrompt(givePrompt, function()
+            local shelterFood = findPath(job.chubby, {"Functional", "Reindeer Food"})
+            return (shelterFood ~= nil and shelterFood:GetAttribute("CargoVisible") == true)
+                or job.chubby:GetAttribute("Rescued") == true
+                or (leftSince["Chubby Reindeer Shelter"] or 0) >= (currentJobStart or started)
+        end, 5)
+        Log.dev(string.format("[Candy] feed: give food ok=%s sledDist=%.1f", tostring(given), sledDist))
+        leaveIfPushed()
+        if given then return "OK" end
+        if stepStop() then return "ABORT" end
+        return "FAIL"
+    end
+
+    -- STEP 2: number of "Light Bundle" items in Players.LocalPlayer.Inventory.
+    local lightLogAt = 0
+    local function lightBundleCount()
+        local inventory = LocalPlayer:FindFirstChild("Inventory")
+        if not inventory then return 0 end
+        local n = 0
+        for _, child in ipairs(inventory:GetChildren()) do
+            if child.Name == "Light Bundle" then n += 1 end
+        end
+        return n
+    end
+
+    -- STEP 2 lights job. Returns "OK" | "FAIL" | "ABORT" | "NONE" (no Light Bundle = not a FAIL).
+    local function lightsJob(job)
+        local landmarkName = job.target
+        local landmark = job.landmark
+        local pines = job.pines
+        local started = currentJobStart or os.clock()   -- R2: jobStart of this job
+        if lightBundleCount() == 0 then
+            -- lastTry set 60 s back, so findCandyJobs retries this landmark after 60 s (120 s cooldown minus 60)
+            lastTry[landmarkName] = os.clock() - 60
+            if os.clock() - lightLogAt >= 60 then
+                lightLogAt = os.clock()
+                Log.dev("[Candy] lights skipped: no Light Bundle")
+            end
+            return "NONE"
+        end
+        lastTry[landmarkName] = os.clock()
+
+        -- R1: every FAIL path goes through here. A landmark that was already rescued, or whose
+        -- ReindeerLeaving arrived since jobStart, is a success even if a hang prompt was missing.
+        local function lightsFail(why)
+            local rescued = landmark:GetAttribute("Rescued") == true
+            local left = (leftSince[landmarkName] or 0) >= started
+            Log.dev(string.format("[Candy] lights %s %s rescued=%s", landmarkName, why, tostring(rescued)))
+            if rescued or left then return "OK" end
+            return "FAIL"
+        end
+
+        local function indexOf(model)
+            for i, v in ipairs(pines) do
+                if v == model then return i end
+            end
+            return 0
+        end
+        local function distFromHRP(model)
+            local hrp = candyHRP()
+            local pos = getPivotPosition(model)
+            if not hrp or not pos then return -1 end
+            return (hrp.Position - pos).Magnitude
+        end
+        -- No per-pine "hung" signal was found in the logs (step 0), so the expectation is a short wait.
+        -- The timer starts on the first poll, i.e. right after the fire.
+        local function waitSeconds(seconds)
+            local t0
+            return function()
+                t0 = t0 or os.clock()
+                return os.clock() - t0 >= seconds
+            end
+        end
+
+        -- a. Connect ONCE (about 3 studs from the LightPlug, line of sight true). Step 0 found no signal: wait 1.2 s.
+        local connectPrompt = findPath(job.lit,
+            {"LightPlug", "PromptPart", "ProximityAttachment", "ProximityInteraction"})
+        if not connectPrompt then return lightsFail("connect missing") end
+        if stepStop() then return "ABORT" end
+        local connectDist = distFromHRP(job.lit)
+        local connected = candyFirePrompt(connectPrompt, waitSeconds(1.2), 2)
+        Log.dev(string.format("[Candy] lights %s connect %d dist=%.1f ok=%s",
+            landmarkName, indexOf(job.lit), connectDist, tostring(connected)))
+        if stepStop() then return "ABORT" end
+        if not connected then return lightsFail("connect failed") end
+
+        -- b. Hang loop, at most 10 steps: plain "Christmas Pine" with an Enabled, not-yet-hung Hang prompt,
+        --    nearest to the last hung point (start = the lit pine). Max distance is 6 (maze) / 14 (chain).
+        local hung = {}
+        local last = job.lit
+        -- Returns the nearest enabled, not-yet-hung plain pine to `last`, nil if none, or "ABORT" (Q2: checked per pine).
+        local function scanNextPlain()
+            local lastPos = getPivotPosition(last)
+            local best, bestDist = nil, nil
+            for _, pine in ipairs(pines) do
+                if stepStop() then return "ABORT" end
+                if pine.Name == "Christmas Pine" and not hung[pine] and lastPos then
+                    local hangPrompt = findPath(pine, {"Main", "ProximityAttachment", "ProximityInteraction"})
+                    local pos = getPivotPosition(pine)
+                    if hangPrompt and hangPrompt.Enabled and pos then
+                        local d = (pos - lastPos).Magnitude
+                        if not bestDist or d < bestDist then best, bestDist = pine, d end
+                    end
+                end
+            end
+            return best
+        end
+        for _ = 1, 10 do
+            if stepStop() then return "ABORT" end
+            local best = scanNextPlain()
+            if best == "ABORT" then return "ABORT" end
+            if not best then break end
+            local hangPrompt = findPath(best, {"Main", "ProximityAttachment", "ProximityInteraction"})
+            local hangDist = distFromHRP(best)
+            local hangOk = candyFirePrompt(hangPrompt, waitSeconds(0.6), 1.5)
+            hung[best] = true
+            last = best
+            Log.dev(string.format("[Candy] lights %s hang %d dist=%.1f ok=%s",
+                landmarkName, indexOf(best), hangDist, tostring(hangOk)))
+            if stepStop() then return "ABORT" end
+        end
+
+        -- Q3: the loop may have stopped on the 10-step cap. If an enabled plain pine is still left,
+        -- do not hang tangled yet; resolve through lightsFail (OK if Rescued or leftSince >= jobStart).
+        if stepStop() then return "ABORT" end
+        local leftover = scanNextPlain()
+        if leftover == "ABORT" then return "ABORT" end
+        if leftover then return lightsFail("hang cap") end
+
+        -- c. No plain candidates left: hang the tangled pine the same way
+        if stepStop() then return "ABORT" end
+        local tangledPrompt = findPath(job.tangled, {"Main", "ProximityAttachment", "ProximityInteraction"})
+        if not tangledPrompt then
+            return lightsFail("tangled missing")
+        end
+        local tangledDist = distFromHRP(job.tangled)
+        local tangledOk = candyFirePrompt(tangledPrompt, waitSeconds(0.6), 1.5)
+        Log.dev(string.format("[Candy] lights %s hang %d dist=%.1f ok=%s",
+            landmarkName, indexOf(job.tangled), tangledDist, tostring(tangledOk)))
+        if stepStop() then return "ABORT" end
+
+        -- d. Success = landmark Rescued, or ReindeerLeaving for this landmark, within 6 s
+        local waitUntil = os.clock() + 6
+        repeat
+            if stepStop() then return "ABORT" end
+            if landmark:GetAttribute("Rescued") == true or (leftSince[landmarkName] or 0) >= started then
+                return "OK"
+            end
+            task.wait(0.1)
+        until os.clock() >= waitUntil
+        return lightsFail("final check")
+    end
+
+    -- STEP 5 balance scales. Returns "OK" (Rescued / ReindeerLeaving since jobStart), "FAIL" (deadline or missing parts),
+    -- "NONE" (no snowblower), or "ABORT".
+    local function balanceJob(job)
+        local landmark, name = job.landmark, job.target
+        local started = currentJobStart or os.clock()
+        lastTry[name] = os.clock()
+        local snowSurf = findPath(landmark, {"Scales", "SnowPan", "Surface"})
+        local reinSurf = findPath(landmark, {"Scales", "ReindeerPan", "Surface"})
+        local heap = findPath(landmark, {"Scales", "SnowPan", "Heap"})
+        if not (snowSurf and reinSurf and heap) then
+            Log.dev("[Candy] balance parts missing")
+            return "FAIL"
+        end
+        if not SNOW.getSnowblower() then
+            if stepStop() then return "ABORT" end  -- F7: stop or death is not a missing tool
+            Log.dev("[Candy] balance snowblower unavailable")
+            return "NONE"
+        end
+        Log.dev("[Candy] balance start " .. name)
+        local TOL = 0.3
+        local function done()
+            return landmark:GetAttribute("Rescued") == true or (leftSince[name] or 0) >= started
+        end
+        local function burst(mode)
+            if not SNOW.setMode(mode) then
+                Log.dev("[Candy] balance mode " .. mode .. " failed")
+                SNOW.settle(1)
+                return
+            end
+            SNOW.standoff(heap.Position, 12, nil, nil)
+            SNOW.aimHold(function() return heap.Position end, 0.6, nil)
+            SNOW.settle(1.0)
+        end
+        while true do
+            if done() then return "OK" end
+            if stepStop() then return "ABORT" end
+            if SNOW.deadline() then return "FAIL" end
+            local d = snowSurf.Position.Y - reinSurf.Position.Y
+            Log.dev(string.format("[Candy] balance d=%.2f", d))
+            if d < -TOL then
+                -- SnowPan lower = too heavy: vacuum the heap
+                burst("Vacuum")
+            elseif d > TOL then
+                -- SnowPan higher = too light: shoot onto the heap (vacuum once first if the Snow pile is empty)
+                if SNOW.snowOf() <= 0 then burst("Vacuum") end
+                burst("Shoot")
+            else
+                SNOW.settle(0.5)
+            end
+        end
+    end
+
+    -- STEP 6 lava moat. Returns "OK" | "FAIL" (deadline, no snow source) | "NONE" | "ABORT".
+    local function lavaJob(job)
+        local landmark, name = job.landmark, job.target
+        local started = currentJobStart or os.clock()
+        lastTry[name] = os.clock()
+        local surf = findPath(landmark, {"Lava", "Surface"})
+        if not surf or not surf:IsA("BasePart") then
+            Log.dev("[Candy] lava surface missing")
+            return "FAIL"
+        end
+        if not SNOW.getSnowblower() then
+            if stepStop() then return "ABORT" end  -- F7: stop or death is not a missing tool
+            Log.dev("[Candy] lava snowblower unavailable")
+            return "NONE"
+        end
+        Log.dev("[Candy] lava start " .. name)
+        local function done()
+            return landmark:GetAttribute("Rescued") == true or (leftSince[name] or 0) >= started
+        end
+        -- F4: nearest point on the Surface EDGE to p. Also used when p is above or inside the Surface:
+        -- an inside point snaps to its nearest edge, never stays in the interior.
+        local function clampToSurface(p)
+            local cf = surf.CFrame
+            local rel = cf:PointToObjectSpace(p)
+            local hx, hz = surf.Size.X / 2, surf.Size.Z / 2
+            local x = math.clamp(rel.X, -hx, hx)
+            local z = math.clamp(rel.Z, -hz, hz)
+            if math.abs(x) < hx and math.abs(z) < hz then
+                if hx - math.abs(rel.X) <= hz - math.abs(rel.Z) then
+                    x = rel.X >= 0 and hx or -hx
+                else
+                    z = rel.Z >= 0 and hz or -hz
+                end
+            end
+            return cf:PointToWorldSpace(Vector3.new(x, 0, z))
+        end
+        -- Box clamp (interior allowed): used only for aim points, which must lie ON the Surface.
+        local function boxClamp(p)
+            local cf = surf.CFrame
+            local rel = cf:PointToObjectSpace(p)
+            local half = surf.Size / 2
+            return cf:PointToWorldSpace(Vector3.new(
+                math.clamp(rel.X, -half.X, half.X),
+                math.clamp(rel.Y, -half.Y, half.Y),
+                math.clamp(rel.Z, -half.Z, half.Z)))
+        end
+        local function nearestPile()
+            local best, bestD = nil, nil
+            for _, pile in ipairs(CollectionService:GetTagged("SnowPile")) do
+                if pile:IsDescendantOf(workspace) then
+                    local pos = getPivotPosition(pile)
+                    if pos then
+                        local dd = (pos - surf.Position).Magnitude
+                        if dd <= 80 and (not bestD or dd < bestD) then best, bestD = pile, dd end
+                    end
+                end
+            end
+            return best
+        end
+        local aimIndex = 0
+        while true do
+            if done() then return "OK" end
+            if stepStop() then return "ABORT" end
+            if SNOW.deadline() then return "FAIL" end
+            -- 1. refill the Snow pile from a SnowPile (Vacuum)
+            if SNOW.snowOf() < 100 then
+                SNOW.setMode("Vacuum")
+                local pile = nearestPile()
+                if pile then
+                    local pilePos = getPivotPosition(pile)
+                    Log.dev("[Candy] lava refill from " .. pile.Name)
+                    SNOW.standoff(pilePos, 10, surf, nil)
+                    SNOW.aimHold(function() return pilePos end, 4, function()
+                        return SNOW.snowOf() >= 100 or not pile:IsDescendantOf(workspace)
+                    end)
+                elseif SNOW.snowOf() <= 0 then
+                    Log.dev("[Candy] lava no snow source")
+                    return "FAIL"
+                end
+            end
+            if stepStop() then return "ABORT" end
+            -- 2. fire (Shoot) at the surface from its nearest edge, 8 studs outside
+            if SNOW.snowOf() > 0 and SNOW.setMode("Shoot") then
+                local hrp = candyHRP()
+                if hrp then
+                    local p0 = clampToSurface(hrp.Position)
+                    local outward = Vector3.new(p0.X - surf.Position.X, 0, p0.Z - surf.Position.Z)
+                    -- standoff keeps the stand point outside the footprint (F4); no safe point = no warp
+                    if SNOW.standoff(p0, 8, surf, outward) then
+                        local inward = Vector3.new(surf.Position.X - p0.X, 0, surf.Position.Z - p0.Z)
+                        if inward.Magnitude > 0.1 then inward = inward.Unit else inward = Vector3.new(0, 0, -1) end
+                        aimIndex = aimIndex % 3 + 1
+                        local aimPos = boxClamp(p0 + inward * ({0, 4, 8})[aimIndex])
+                        local standHRP = candyHRP()
+                        if standHRP and (aimPos - standHRP.Position).Magnitude <= 20 then
+                            Log.dev(string.format("[Candy] lava fire point %d", aimIndex))
+                            SNOW.aimHold(function() return aimPos end, 3, function() return SNOW.snowOf() <= 0 end)
+                        end
+                    end
+                end
+            end
+            SNOW.settle(0.3)
+        end
+    end
+
+    -- STEP 7 snow-stuck reindeer (landmark found by SNOW.isCandidate). Returns "OK" | "FAIL" (deadline) | "NONE" | "ABORT".
+    local function snowstuckJob(job)
+        local landmark, name = job.landmark, job.target
+        local started = currentJobStart or os.clock()
+        lastTry[name] = os.clock()
+        if not SNOW.getSnowblower() then
+            if stepStop() then return "ABORT" end  -- F7: stop or death is not a missing tool
+            Log.dev("[Candy] snowstuck snowblower unavailable")
+            return "NONE"
+        end
+        Log.dev("[Candy] snowstuck start " .. name)
+        local function done()
+            return landmark:GetAttribute("Rescued") == true or (leftSince[name] or 0) >= started
+        end
+        local function volumeOf(inst)
+            if inst:IsA("BasePart") then return inst.Size.X * inst.Size.Y * inst.Size.Z end
+            if inst:IsA("Model") then
+                local s = inst:GetExtentsSize()
+                return s.X * s.Y * s.Z
+            end
+            return 0
+        end
+        while true do
+            if done() then return "OK" end
+            if stepStop() then return "ABORT" end
+            if SNOW.deadline() then return "FAIL" end
+            SNOW.setMode("Vacuum")
+            local piles = {}
+            for _, pile in ipairs(CollectionService:GetTagged("SnowPile")) do
+                if pile:IsDescendantOf(landmark) then table.insert(piles, pile) end
+            end
+            table.sort(piles, function(a, b) return volumeOf(a) > volumeOf(b) end)
+            if #piles == 0 then
+                Log.dev("[Candy] snowstuck no SnowPile left in " .. name)
+                SNOW.settle(1)
+            end
+            for _, pile in ipairs(piles) do
+                if stepStop() or done() then break end
+                if pile:IsDescendantOf(landmark) then
+                    local pos = getPivotPosition(pile)
+                    if pos then
+                        SNOW.standoff(pos, 10, nil, nil)
+                        SNOW.aimHold(function() return pos end, 4, function()
+                            return done() or not pile:IsDescendantOf(landmark)
+                        end)
+                    end
+                end
+            end
+        end
+    end
+
+    -- STEP 8 ice race. Returns "OK" (LapsComplete or Rescued), "FAIL" (laps/deadline), "NONE" (path unknown), "ABORT".
+    local function raceJob(job)
+        local landmark, name = job.landmark, job.target
+        lastTry[name] = os.clock()
+        local functional = landmark:FindFirstChild("Functional")
+        if not functional then
+            Log.dev("[Candy] race Functional folder missing")
+            return "FAIL"
+        end
+        -- 1. discovery: log the children of Functional with their attributes, once per session
+        if not SNOW.raceLogged then
+            SNOW.raceLogged = true
+            for _, child in ipairs(functional:GetChildren()) do
+                local parts = {}
+                for key, value in pairs(child:GetAttributes()) do
+                    table.insert(parts, key .. "=" .. tostring(value))
+                end
+                Log.dev(string.format("[Candy] race child %s [%s] %s", child.Name, child.ClassName, table.concat(parts, ", ")))
+            end
+        end
+        local function lapsDone()
+            if landmark:GetAttribute("Rescued") == true or functional:GetAttribute("LapsComplete") == true then return true end
+            local flag = functional:FindFirstChild("LapsComplete")
+            return flag ~= nil and flag:IsA("BoolValue") and flag.Value == true
+        end
+        Log.dev("[Candy] race start " .. name)
+        -- C1: no referee talk. The laps start after the warp to the first waypoint (below).
+        if stepStop() then return "ABORT" end
+        -- 3. path: (A) >= 4 Ice/Glacier parts sorted by angle, (B) fixed log path if the landmark sits there, else (C) NONE
+        local ice = {}
+        for _, d in ipairs(landmark:GetDescendants()) do
+            if d:IsA("BasePart") and (d.Name == "Ice" or d.Material == Enum.Material.Ice or d.Material == Enum.Material.Glacier) then
+                table.insert(ice, d)
+            end
+        end
+        local waypoints = {}
+        if #ice >= 4 then
+            local cx, cz = 0, 0
+            for _, p in ipairs(ice) do
+                cx += p.Position.X
+                cz += p.Position.Z
+            end
+            cx /= #ice
+            cz /= #ice
+            table.sort(ice, function(a, b)
+                return math.atan2(a.Position.Z - cz, a.Position.X - cx) < math.atan2(b.Position.Z - cz, b.Position.X - cx)
+            end)
+            for _, p in ipairs(ice) do table.insert(waypoints, p.Position) end
+            Log.dev(string.format("[Candy] race path ice parts n=%d", #ice))
+        else
+            local okBox, boxCF = pcall(function() return (landmark:GetBoundingBox()) end)
+            local c = okBox and boxCF and boxCF.Position
+            if c and math.sqrt((c.X + 618) ^ 2 + (c.Z + 223) ^ 2) <= 40 then
+                for _, w in ipairs(RACE_WAYPOINTS) do table.insert(waypoints, Vector3.new(w[1], 10, w[2])) end
+                Log.dev("[Candy] race path log waypoints n=14")
+            else
+                local okPivot, pivot = pcall(function() return landmark:GetPivot().Position end)
+                Log.dev("[Candy] race path unknown pivot=" .. (okPivot and tostring(pivot) or "?"))
+                return "NONE"
+            end
+        end
+        -- C1: warp to the first waypoint of the built path, then drive the laps
+        local raceHRP = candyHRP()
+        if not raceHRP then return "ABORT" end
+        raceHRP.CFrame = CFrame.new(waypoints[1] + Vector3.new(0, 3, 0))
+        raceHRP.AssemblyLinearVelocity = Vector3.zero
+        task.wait(0.2)
+        -- 4-5. drive the path with MoveTo (3 s per waypoint, then warps), up to 6 laps
+        local MAX_LAPS = 6
+        for lap = 1, MAX_LAPS do
+            for _, wp in ipairs(waypoints) do
+                if lapsDone() then return "OK" end
+                if stepStop() then return "ABORT" end
+                if SNOW.deadline() then return "FAIL" end
+                SNOW.walkTo(wp, 3, nil)
+                if stepStop() then return "ABORT" end
+            end
+            Log.dev(string.format("[Candy] race lap %d/%d", lap, MAX_LAPS))
+        end
+        if lapsDone() then return "OK" end
+        return "FAIL"
+    end
+
+    local function runCandyJob(job)
+        if job.kind == "candy" then return collectCandy(job) end
+        if job.kind == "present" then return presentJob(job) end
+        if job.kind == "feed" then return feedJob(job) end
+        if job.kind == "lights" then return lightsJob(job) end
+        if job.kind == "balance" then return balanceJob(job) end
+        if job.kind == "lava" then return lavaJob(job) end
+        if job.kind == "snowstuck" then return snowstuckJob(job) end
+        if job.kind == "race" then return raceJob(job) end
+        return "NONE"
+    end
+
+    local function doOneCandyJob(job)
+        if not TaskLock.tryAcquire("Candy") then return end
+        local budgets = {candy = 12, present = 15, feed = 28, lights = 35, balance = 60, lava = 60, snowstuck = 45, race = 90}
+        -- R4: one clock reading. readAt is taken right before the remaining-time call, so
+        -- gateOpenTime = readAt + remaining and jobStart = readAt use the same instant.
+        local readAt = os.clock()
+        local timeOk, remaining = pcall(getStrongholdTimeRemaining)
+        if not timeOk or type(remaining) ~= "number" then
+            Log.dev("[Candy] gate time read failed")
+            TaskLock.release("Candy")
+            return
+        end
+        if remaining - math.max(Config.CandyJobBudget or 20, budgets[job.kind] or 0) < 5 then
+            TaskLock.release("Candy")
+            return
+        end
+        -- F-02: deadline = min(jobStart + kindBudget, gateOpenTime - CandyStopMargin)
+        local jobStart = readAt
+        local gateOpenTime = readAt + remaining
+        currentJobStart = jobStart
+        currentDeadline = math.min(jobStart + (budgets[job.kind] or 20),
+            gateOpenTime - (Config.CandyStopMargin or 25))
+        jobRunning = true   -- R5: stop() waits only while this is true
+        local hrp, home
+        local beforeCandy = candyCanesCount()
+        local runOk, verdict = pcall(function()
+            local humanoid
+            hrp, humanoid = candyHRP()
+            if not (hrp and humanoid) then return "ABORT" end
+            home = strongholdFloorPos or hrp.Position
+            return runCandyJob(job)
+        end)
+        unpinCharacter("Candy")  -- C3: backstop, the job never ends with a pin set
+        -- Q1: classify errors. Evaluated while currentDeadline is still set, so candyShouldAbort() sees the deadline.
+        if not runOk then
+            local msg = tostring(verdict)
+            local abortNow = CandyFarm.stopRequested or candyShouldAbort()
+            if not abortNow then
+                local character = LocalPlayer.Character
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                local root = character and character:FindFirstChild("HumanoidRootPart")
+                abortNow = character == nil or humanoid == nil or humanoid.Health <= 0 or root == nil
+            end
+            verdict = abortNow and "ABORT" or "FAIL"
+            Log.dev(string.format("[Candy] job error kind=%s verdict=%s: %s", tostring(job.kind), verdict, msg))
+        elseif verdict ~= "OK" and verdict ~= "FAIL" and verdict ~= "NONE" then
+            verdict = "ABORT"
+        end
+        currentDeadline = nil
+        if hrp and home then
+            pcall(function()
+                local liveHRP = candyHRP()
+                if liveHRP then liveHRP.CFrame = CFrame.new(home) end
+            end)
+        end
+
+        -- F-18: only FAIL counts against a kind; NONE and ABORT are neither success nor failure
+        if verdict == "OK" then
+            kindFail[job.kind] = 0
+            if job.kind == "feed" or job.kind == "lights" or job.kind == "balance"
+                or job.kind == "lava" or job.kind == "snowstuck" or job.kind == "race" then
+                doneLandmarks[job.target] = true
+            end
+        elseif verdict == "FAIL" then
+            kindFail[job.kind] = (kindFail[job.kind] or 0) + 1
+            if kindFail[job.kind] >= 2 then
+                disabledKinds[job.kind] = true
+                Log.err("[Candy] disabled kind=" .. tostring(job.kind), "2 consecutive failures")
+            end
+        end
+        Log.dev(string.format("[Candy] job kind=%s target=%s result=%s CandyCanesDelta=%d",
+            tostring(job.kind), tostring(job.target), verdict, candyCanesCount() - beforeCandy))
+        currentJobStart = nil
+        jobRunning = false
+        TaskLock.release("Candy")
+    end
+
+    -- ============================================
+    -- AUTO COINS: collect Coin Stacks in workspace.Items wherever they are.
+    -- 1. the game's own helper Client.InteractionHandler.CheckCollectCurrency(coin, "ItemBag")
+    -- 2. then proximity prompts and firetouchinterest
+    -- 3. warp fallback only when no candy job runs, TaskLock and DragLock are free, and at most 2 warps per coin.
+    --    The warp always returns to the saved CFrame.
+    -- Runs every 1 s, independent of Config.CandyFarm. Config.AutoCoins = false disables it.
+    -- ============================================
+    -- F5: module-level stop flag for the coin worker. No script unload/shutdown signal exists, so nothing sets it
+    -- yet; the worker also exits when a newer run of this script bumps _G.CoinFarmRun.
+    local CoinFarm = {stop = false}
+    do
+        local helper = nil
+        local helperRetryAt = 0
+        local helperLogged = false
+        local lastErrLog = 0
+        local lastSummary = os.clock()
+        local stats = {collected = 0, failed = 0, helper = 0, warp = 0, pull = 0}
+        local attemptAt = setmetatable({}, {__mode = "k"})   -- next helper attempt per coin
+        local blockedUntil = setmetatable({}, {__mode = "k"}) -- coin skipped for warps until this time
+        local warpTries = setmetatable({}, {__mode = "k"})
+        local pullTries = setmetatable({}, {__mode = "k"})   -- C2: game pulls per coin (max 2 before a warp)
+
+        local function logErr(msg)
+            if os.clock() - lastErrLog >= 30 then
+                lastErrLog = os.clock()
+                Log.dev("[Candy] coins error: " .. msg)
+            end
+        end
+
+        -- Looks up the game's helper once; retries every 10 s until it exists. Logs the first failure only.
+        local function resolveHelper()
+            if helper then return helper end
+            if os.clock() < helperRetryAt then return nil end
+            helperRetryAt = os.clock() + 10
+            local ok, result = pcall(function()
+                return require(LocalPlayer.PlayerScripts.Client).InteractionHandler.CheckCollectCurrency
+            end)
+            if ok and type(result) == "function" then
+                helper = result
+                Log.dev("[Candy] coins helper available")
+            elseif not helperLogged then
+                helperLogged = true
+                Log.dev("[Candy] coins helper unavailable: " .. tostring(result))
+            end
+            return helper
+        end
+
+        local function coinGone(coin, itemsFolder)
+            return coin.Parent == nil or not coin:IsDescendantOf(itemsFolder)
+        end
+
+        local function waitGone(coin, itemsFolder, seconds)
+            local t0 = os.clock()
+            repeat task.wait(0.1) until coinGone(coin, itemsFolder) or os.clock() - t0 >= seconds
+            return coinGone(coin, itemsFolder)
+        end
+
+        -- C2: after the game pull the coin is next to the HRP. Calls the helper again, then the prompt or touch.
+        local function collectNear(coin)
+            local h = resolveHelper()
+            if h then
+                stats.helper += 1
+                pcall(h, coin, "ItemBag")
+            end
+            local prompt = coin:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if prompt and fireproximityprompt then pcall(fireproximityprompt, prompt) end
+            local part = coin:IsA("BasePart") and coin or coin:FindFirstChildWhichIsA("BasePart", true)
+            local root = candyHRP()
+            if part and root and part:FindFirstChild("TouchInterest") and firetouchinterest then
+                pcall(firetouchinterest, root, part, 0)
+                pcall(firetouchinterest, root, part, 1)
+            end
+        end
+
+        -- F3: warps next to the coin, tries the prompt and touch, then always warps back.
+        -- TaskLock and DragLock are taken with non-blocking tryAcquire for the whole warp and released after the
+        -- warp-back on every path. A candy job starts only through TaskLock.tryAcquire("Candy"), so it cannot
+        -- overlap. Returns true only when a warp ran.
+        local function tryWarp(coin)
+            if not TaskLock.tryAcquire("Coin") then return false end
+            if not DragLock.tryAcquire("Coin") then
+                TaskLock.release("Coin")
+                return false
+            end
+            if jobRunning then
+                DragLock.release("Coin")
+                TaskLock.release("Coin")
+                return false
+            end
+            local savedCF = nil
+            local ok, err = pcall(function()
+                local hrp = candyHRP()
+                local pos = getPivotPosition(coin)
+                if not hrp or not pos then error("no character or coin position") end
+                savedCF = hrp.CFrame
+                hrp.CFrame = CFrame.new(pos + Vector3.new(0, 2, 0))
+                pinCharacter(hrp.CFrame, "Coin")  -- C3: hold the coin spot until warp-back
+                task.wait(0.2)
+                local h = resolveHelper()
+                if h then pcall(h, coin, "ItemBag") end
+                local prompt = coin:FindFirstChildWhichIsA("ProximityPrompt", true)
+                if prompt and fireproximityprompt then pcall(fireproximityprompt, prompt) end
+                local part = coin:IsA("BasePart") and coin or coin:FindFirstChildWhichIsA("BasePart", true)
+                local root = candyHRP()
+                if part and root and part:FindFirstChild("TouchInterest") and firetouchinterest then
+                    pcall(firetouchinterest, root, part, 0)
+                    pcall(firetouchinterest, root, part, 1)
+                end
+                task.wait(1)
+            end)
+            unpinCharacter("Coin")  -- C3: release the pin before the warp-back
+            -- always warp back, then release
+            pcall(function()
+                local root = candyHRP()
+                if root and savedCF then root.CFrame = savedCF end
+            end)
+            DragLock.release("Coin")
+            TaskLock.release("Coin")
+            if not ok then logErr("warp " .. tostring(err)) end
+            return true
+        end
+
+        local function coinPass()
+            if Config.AutoCoins == false then return end
+            local character = LocalPlayer.Character
+            if not character or not character:FindFirstChild("HumanoidRootPart") then return end
+            local itemsFolder = workspace:FindFirstChild("Items")
+            if not itemsFolder then return end
+            local now = os.clock()
+            for _, item in ipairs(itemsFolder:GetChildren()) do
+                local isCoin = item.Name == "Coin Stack" or item:GetAttribute("Interaction") == "Currency"
+                if isCoin and (attemptAt[item] or 0) <= now and (blockedUntil[item] or 0) <= now then
+                    attemptAt[item] = now + 3
+                    local h = resolveHelper()
+                    if h then
+                        stats.helper += 1
+                        local okCall, errCall = pcall(h, item, "ItemBag")
+                        if not okCall then logErr("helper " .. tostring(errCall)) end
+                    end
+                    -- C2: pull step before the warp. Needs the game's pull, not the Stronghold window (it takes DragLock itself),
+                    -- DragLock free, and fewer than 2 pulls for this coin. The pull moves the coin, not the player.
+                    local canPull = type(_G.pullItem) == "function" and _G.StrongholdWaitWindow ~= true
+                    if waitGone(item, itemsFolder, 1.5) then
+                        stats.collected += 1
+                    elseif canPull and (pullTries[item] or 0) < 2 then
+                        if DragLock.tryAcquire("Coin") then
+                            pullTries[item] = (pullTries[item] or 0) + 1
+                            local okPull, pulled = pcall(_G.pullItem, item)
+                            DragLock.release("Coin")
+                            if not okPull then logErr("pull " .. tostring(pulled)) end
+                            if okPull and pulled == true then
+                                collectNear(item)
+                                if waitGone(item, itemsFolder, 1.5) then
+                                    stats.collected += 1
+                                    stats.pull += 1
+                                end
+                            end
+                        end
+                    elseif Config.CoinWarpFallback ~= false and (warpTries[item] or 0) < 2 then
+                        -- tryWarp takes the locks itself; when they are busy it returns false and nothing is counted
+                        if tryWarp(item) then
+                            warpTries[item] = (warpTries[item] or 0) + 1
+                            stats.warp += 1
+                            if coinGone(item, itemsFolder) then
+                                stats.collected += 1
+                            else
+                                stats.failed += 1
+                                if warpTries[item] >= 2 then blockedUntil[item] = os.clock() + 60 end
+                            end
+                        end
+                    end
+                end
+            end
+            if os.clock() - lastSummary >= 60 then
+                lastSummary = os.clock()
+                Log.dev(string.format("[Candy] coins summary collected=%d failed=%d helper=%d pull=%d warp=%d",
+                    stats.collected, stats.failed, stats.helper, stats.pull, stats.warp))
+            end
+        end
+
+        -- F5: the worker exits when CoinFarm.stop is set or a newer run of the script has started.
+        -- While Config.AutoCoins is false it only checks once every 5 s.
+        _G.CoinFarmRun = (_G.CoinFarmRun or 0) + 1
+        local myRun = _G.CoinFarmRun
+        task.spawn(function()
+            while not CoinFarm.stop and _G.CoinFarmRun == myRun do
+                if Config.AutoCoins == false then
+                    task.wait(5)
+                else
+                    local okPass, errPass = pcall(coinPass)
+                    if not okPass then logErr("pass " .. tostring(errPass)) end
+                    task.wait(1)
+                end
+            end
+            Log.dev("[Candy] coins worker stopped")
+        end)
+    end
+
+    function CandyFarm.start()
+        if not Config.CandyFarm or CandyFarm.running then return end
+        CandyFarm.running = true
+        CandyFarm.stopRequested = false
+        task.spawn(function()
+            while _G.StrongholdWaitWindow and not CandyFarm.stopRequested do
+                pcall(function()
+                    if candyCanWork() then
+                        local jobs = findCandyJobs()
+                        if jobs[1] then doOneCandyJob(jobs[1]) end
+                    end
+                end)
+                task.wait(0.5)
+            end
+            TaskLock.release("Candy")
+            CandyFarm.running = false
+        end)
+    end
+
+    -- F-19: set the abort flag, wait at most 2 s for the running job to return (jobs check the flag
+    -- between steps), then warp home.
+    -- R5: waits only while a job is actually running (jobRunning). With no job, it returns at once.
+    function CandyFarm.stop(timeout)
+        CandyFarm.stopRequested = true
+        local wasRunning = CandyFarm.running
+        local t0 = os.clock()
+        local cap = math.min(timeout or 2, 2)
+        while jobRunning and os.clock() - t0 < cap do task.wait(0.1) end
+        if jobRunning then
+            Log.err("[Candy] stop timeout", "forcing return to wait position")
+        end
+        if wasRunning then
+            local hrp = candyHRP()
+            if strongholdFloorPos and hrp then
+                pcall(function() hrp.CFrame = CFrame.new(strongholdFloorPos) end)
+            end
+        end
+        TaskLock.release("Candy")
+    end
+end
+
 -- ============================================
 -- STEP 4: Wait for Stronghold to Open
 -- ============================================
@@ -5050,23 +6780,41 @@ end
 Log.dev("\n[Step 4] Waiting for Stronghold to open...")
 updateStatus("Waiting for Stronghold...")
 
+_G.StrongholdWaitWindow = true
+CandyFarm.start()
 while true do
-    local remaining = getStrongholdTimeRemaining()
+    -- F-08: a runtime error in this body must not kill the wait loop; the candy farm is stopped
+    -- and the loop keeps waiting for the gate.
+    local stepOk, isOpen = pcall(function()
+        local remaining = getStrongholdTimeRemaining()
 
-    if not remaining then
-        updateStatus("Stronghold Timer Not Found...")
+        if not remaining then
+            updateStatus("Stronghold Timer Not Found...")
+            task.wait(1)
+        elseif remaining <= 0 then
+            Log.dev("✅ Stronghold is OPEN!")
+            updateStatus("✅ Stronghold Open!")
+            return true
+        else
+            local minutes = math.floor(remaining / 60)
+            local seconds = math.floor(remaining % 60)
+            updateStatus(string.format("Stronghold: %02d:%02d", minutes, seconds))
+            task.wait(1)
+        end
+        return false
+    end)
+    if not stepOk then
+        _G.StrongholdWaitWindow = false
+        CandyFarm.stop()
+        Log.dev("[Candy] step4 error: " .. tostring(isOpen))
         task.wait(1)
-    elseif remaining <= 0 then
-        Log.dev("✅ Stronghold is OPEN!")
-        updateStatus("✅ Stronghold Open!")
+    elseif isOpen then
         break
-    else
-        local minutes = math.floor(remaining / 60)
-        local seconds = math.floor(remaining % 60)
-        updateStatus(string.format("Stronghold: %02d:%02d", minutes, seconds))
-        task.wait(1)
     end
 end
+
+_G.StrongholdWaitWindow = false
+CandyFarm.stop(10)
 
 -- ============================================
 -- WOODSMAN FARM LOOPS — โหลดจาก Module_Woodsman.lua
